@@ -134,6 +134,24 @@ Traffic from a sandbox to an address owned by the host (the DNS proxy at `10.200
 `sbin_<k>` therefore accepts only established traffic, DNS to the sandbox's own proxy, and relay ports reached through a redirect (`ct status dnat`), and logs and drops everything else as `host_access`.
 This also stops sandbox A from querying sandbox B's proxy, which would let A borrow B's allowlist, and from connecting to any relay directly.
 
+### The listeners answer their sandbox only
+
+The DNS proxy and the relay of sandbox *k* listen on `10.200.k.1`, an address of the host, so without a rule anything that can route a packet to the host reaches them: a container on the same host, a pod, a machine on the LAN with a route.
+A query from there would be logged as the sandbox's, its answer would go into the sandbox's allow set, and a refused one would count for the sandbox's `dns_refused` quarantine trigger, so a neighbour could get a sandbox cut off.
+The `input` chain therefore ends with one rule that drops everything to `10.200.0.0/16` that arrived neither on a sandbox interface (`veth-h*`, which `sbin_<k>` has judged by then) nor on `lo` (the host itself).
+It is a plain counted drop, without a log line: the packet belongs to no sandbox.
+For the same reason the metrics listen on `127.0.0.1` unless `--metrics-addr` says otherwise; they name every sandbox.
+
+### Ports that another table forwards from the host's addresses
+
+A packet that a sandbox addresses to the host skips `sb_<k>` (the first rule of `prerouting`) and is judged in `input`, by `sbin_<k>`.
+On a host that also runs containers this left a way round: a published container port is a DNAT from every local address to the container, in Docker's or Kubernetes' own table at the `dstnat` priority, which is after sandwall's `prerouting` and before routing.
+The sandbox's packet to `<host address>:<published port>` was accepted as host-bound, then rewritten and forwarded, and never reached `input`; the container answered.
+The same held for a Kubernetes NodePort and for the sandbox's own gateway address `10.200.k.1`.
+The `forward` chain therefore sends every packet that came in on a sandbox interface with `ct status dnat` to `sbin_<k>`.
+sandwall's own redirect to the relay never appears in `forward` (a redirect ends in `input`), so such a packet was DNATed by someone else, and `sbin_<k>` denies it as `host_access`, logged for the sandbox, with the destination it was rewritten to.
+`test/e2e/reject.sh` publishes a port the way Docker does and checks it.
+
 ### Blocked ranges
 
 Private, loopback, link-local (including cloud metadata at `169.254.169.254`), CGNAT, multicast and reserved ranges, including `240.0.0.0/4` with limited broadcast, are dropped as `blocked_range`.
@@ -147,6 +165,20 @@ Connections that are only half closed (CLOSE_WAIT) still count, as they should.
 
 Over-limit connections jump to a shared `conn_reject` chain that answers TCP with a reset and everything else with `icmpx admin-prohibited`.
 A plain `reject` would send ICMP port-unreachable, which the kernel rate-limits per destination (`net.ipv4.icmp_ratelimit`): in a burst, most rejects became silent drops and the client timed out (16 refused and 20 timed out of 36 attempts).
+
+### Drop or reject
+
+What a policy denies is dropped by default: the client learns nothing and waits for its timeout.
+That suits a sandbox whose code is an adversary, and it is slow for one that runs ordinary tools: a build that tries a mirror at a private address, or a resolver library with a hard-coded server, waits several seconds for each attempt.
+`egress.deny_action: reject` in a policy, or `--deny-action reject` on the daemon for policies that do not say, sends those denials through `conn_reject` instead: `dns_bypass`, `ipv6`, `blocked_range`, `not_allowed` and, in `sbin_<k>`, `host_access`.
+The log line and the counters are the same; only the verdict differs.
+
+Three denials drop regardless.
+The new-connection rate limit, because an answer to every packet of a flood is a flood (and the kernel would rate-limit the ICMP errors into drops anyway).
+Quarantine, because a quarantined sandbox gets nothing.
+Unknown `veth-h*` interfaces, which belong to no sandbox and so to no policy.
+
+The deny action is rendered per sandbox, so a policy reload changes it atomically with the rest of the chain.
 
 `ct count` uses the kernel's `nf_conncount`, shared with iptables `connlimit`, which prunes its list lazily.
 Closed connections and rejected attempts stay in the list until a later connection attempt prunes them, at most once per jiffy and about 8 entries at a time.

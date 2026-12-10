@@ -113,10 +113,12 @@ func deleteIFB(name string) error {
 }
 
 // deleteQdisc removes a root or ingress qdisc, treating "nothing to delete"
-// as success.
+// as success. A host without tc has nothing to delete either: only tc puts
+// these qdiscs there. So a policy without bandwidth limits needs no iproute2,
+// and one with a limit still fails, in tbf, with an error that names tc.
 func deleteQdisc(ctx context.Context, dev, parent string) error {
 	err := tc(ctx, "qdisc", "del", "dev", dev, parent)
-	if err == nil {
+	if err == nil || errors.Is(err, exec.ErrNotFound) {
 		return nil
 	}
 	msg := err.Error()

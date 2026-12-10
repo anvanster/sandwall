@@ -1,0 +1,9 @@
+egress:
+  default: deny
+  deny_action: reject
+  allow_domains:
+    - pypi.org
+limits:
+  max_conns: 64
+  new_conns_per_sec: 20
+  dns_qps: 50

@@ -1,0 +1,5 @@
+egress:
+  default: deny
+  deny_action: drop
+  allow_domains:
+    - pypi.org

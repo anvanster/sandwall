@@ -92,9 +92,26 @@ const (
 	MaxTriggerWindow = 24 * time.Hour
 )
 
+// What a denied packet gets (egress.deny_action, daemon --deny-action).
+const (
+	// DenyDrop: nothing. The client waits for its timeout, and learns
+	// nothing about what is filtered.
+	DenyDrop = "drop"
+	// DenyReject: a TCP reset, or an ICMP error for other protocols. The
+	// client fails at once.
+	DenyReject = "reject"
+)
+
+// ValidDenyAction reports whether s names a deny action.
+func ValidDenyAction(s string) bool { return s == DenyDrop || s == DenyReject }
+
 // Egress holds the allowlist.
 type Egress struct {
-	Default      string   `yaml:"default" json:"default"`
+	Default string `yaml:"default" json:"default"`
+	// DenyAction is DenyDrop or DenyReject; empty means the daemon's
+	// --deny-action. The new-connection rate limit and quarantine drop
+	// regardless.
+	DenyAction   string   `yaml:"deny_action,omitempty" json:"deny_action,omitempty"`
 	AllowDomains []string `yaml:"allow_domains" json:"allow_domains"`
 	AllowCIDRs   []string `yaml:"allow_cidrs" json:"allow_cidrs"`
 	// AllowMultitenant acknowledges allow_domains wildcards over shared
@@ -147,6 +164,11 @@ func (p *Policy) normalize() error {
 		p.Egress.Default = "deny"
 	default:
 		errs = append(errs, fmt.Errorf("egress.default: only \"deny\" is supported, got %q", p.Egress.Default))
+	}
+
+	p.Egress.DenyAction = strings.ToLower(strings.TrimSpace(p.Egress.DenyAction))
+	if a := p.Egress.DenyAction; a != "" && !ValidDenyAction(a) {
+		errs = append(errs, fmt.Errorf("egress.deny_action: want %q or %q, got %q", DenyDrop, DenyReject, a))
 	}
 
 	domains := make([]string, 0, len(p.Egress.AllowDomains))
@@ -348,6 +370,16 @@ func (p *Policy) Lint() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// Rejects reports whether denied packets are answered instead of dropped;
+// daemonDefault is the daemon's --deny-action, used when the policy does
+// not say.
+func (p *Policy) Rejects(daemonDefault string) bool {
+	if p.Egress.DenyAction != "" {
+		return p.Egress.DenyAction == DenyReject
+	}
+	return daemonDefault == DenyReject
 }
 
 // EgressBitsPerSec returns the sandbox-to-world bandwidth cap, or 0 for none.
