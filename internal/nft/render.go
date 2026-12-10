@@ -10,14 +10,17 @@
 //	  map pre_vmap, in_vmap, nat_vmap           (ifname -> jump sb_<k> / sbin_<k> / sbnat_<k>)
 //	  chain prerouting  (hook)  host-bound traffic to input; iifname vmap @pre_vmap; unknown veth-h* drop
 //	  chain relay_redirect (hook, nat) with the relay: iifname vmap @nat_vmap
-//	  chain forward     (hook)  nothing reaches a sandbox but replies
-//	  chain input       (hook)  iifname vmap @in_vmap;  unknown veth-h* drop
+//	  chain forward     (hook)  nothing reaches a sandbox but replies; what another
+//	                            table's DNAT forwards for a sandbox goes to sbin_<k>
+//	  chain input       (hook)  iifname vmap @in_vmap;  unknown veth-h* drop;
+//	                            sandbox-side addresses from anywhere else drop
 //	  chain postrouting (hook)  masquerade sandbox traffic leaving the host
 //	  chain sb_<k>      per-sandbox egress policy
 //	  chain sbin_<k>    per-sandbox access to host-local addresses (DNS proxy only)
 //	  chain sbnat_<k>   allowed TCP to the relay: all of it with an upstream proxy (except
 //	                    no_proxy destinations), ports 80 and 443 with the SNI check
-//	  chain conn_reject shared reject for connection-limit overflows
+//	  chain conn_reject shared reject: connection-limit overflows, and every
+//	                    denial of a sandbox with deny_action reject
 //	  set allow_<k>     DNS-learned IPs, per-element timeout
 //	  set allow_cidr_<k> static CIDRs from policy
 //	  set direct_<k>    DNS-learned IPs of no_proxy names, per-element timeout
@@ -144,6 +147,12 @@ type SandboxConfig struct {
 	// its allow and direct sets are emptied, and only DNS to its own proxy
 	// is admitted. Policy limits and allowlists are kept for the release.
 	Quarantined bool
+	// Reject answers what the policy denies (a TCP reset, an ICMP error for
+	// everything else) instead of dropping it, so the client fails at once
+	// and not after its timeout. The rate limit, quarantine and unknown
+	// interfaces drop regardless: an answer to each packet of a flood is a
+	// flood, and a quarantined sandbox gets nothing.
+	Reject bool
 }
 
 // AllowEntry is one DNS-learned address and how long it stays allowed.
@@ -175,6 +184,19 @@ func ParseLogPrefix(prefix string) (k int, reason string, ok bool) {
 
 func logDrop(k int, reason string) string {
 	return fmt.Sprintf("counter log group %d prefix %q drop", LogGroup, LogPrefix(k, reason))
+}
+
+// logReject logs like logDrop and answers through conn_reject.
+func logReject(k int, reason string) string {
+	return fmt.Sprintf("counter log group %d prefix %q jump conn_reject", LogGroup, LogPrefix(k, reason))
+}
+
+// deny is the verdict for a packet the sandbox's policy does not allow.
+func (cfg SandboxConfig) deny(reason string) string {
+	if cfg.Reject {
+		return logReject(cfg.Index, reason)
+	}
+	return logDrop(cfg.Index, reason)
 }
 
 type builder struct{ strings.Builder }
@@ -253,6 +275,14 @@ func RenderBase(cfg BaseConfig) string {
 	b.line("delete map inet %s fwd_vmap", t)
 	// Replies on flows a quarantined sandbox had open must not reach it.
 	b.line("add rule inet %s forward oifname @quarantined counter drop", t)
+	// What a sandbox sends to an address of the host skips sb_<k> and is
+	// judged in input. Another table's DNAT can take it away before it gets
+	// there: a container's published port (Docker, a Kubernetes NodePort) is
+	// a DNAT from the host's addresses to the container, and the packet is
+	// then forwarded. The relay redirect never shows up here (it ends in
+	// input), so a DNATed packet from a sandbox in forward is host access,
+	// and sbin_<k> refuses and logs it as such.
+	b.line("add rule inet %s forward iifname \"veth-h*\" ct status dnat iifname vmap @in_vmap", t)
 	b.line("add rule inet %s forward oifname \"veth-h*\" ct state established,related accept", t)
 	b.line("add rule inet %s forward oifname \"veth-h*\" counter drop", t)
 
@@ -263,6 +293,13 @@ func RenderBase(cfg BaseConfig) string {
 	b.line("add rule inet %s input iifname \"veth-h*\" meta pkttype { broadcast, multicast } fib saddr type local accept", t)
 	b.line("add rule inet %s input iifname vmap @in_vmap", t)
 	b.line("add rule inet %s input iifname \"veth-h*\" %s", t, logDrop(0, ReasonUnknownIface))
+	// A sandbox's DNS proxy and relay listen on its host-side address and
+	// serve that sandbox only. Anything else on the host's networks
+	// (containers, other machines on the LAN) could otherwise ask a
+	// sandbox's proxy: its queries would be logged and counted as the
+	// sandbox's, and their answers allowed for it. The host itself reaches
+	// its own addresses over lo.
+	b.line("add rule inet %s input iifname != \"veth-h*\" iifname != \"lo\" ip daddr %s counter drop", t, addressing.TransferSupernet)
 
 	b.line("add chain inet %s postrouting { type nat hook postrouting priority srcnat; policy accept; }", t)
 	b.line("flush chain inet %s postrouting", t)
@@ -339,18 +376,18 @@ func RenderSandbox(cfg SandboxConfig) (string, error) {
 	//    and is admitted by sbin_<k>; kept so the chain reads as a complete policy.
 	b.line("%s ip daddr %s meta l4proto { tcp, udp } th dport 53 accept", chain, sb.HostAddr)
 	// 3. Any other DNS or DoT is a bypass attempt.
-	b.line("%s meta l4proto { tcp, udp } th dport { 53, 853 } %s", chain, logDrop(k, ReasonDNSBypass))
-	b.line("%s meta nfproto ipv6 %s", chain, logDrop(k, ReasonIPv6))
+	b.line("%s meta l4proto { tcp, udp } th dport { 53, 853 } %s", chain, cfg.deny(ReasonDNSBypass))
+	b.line("%s meta nfproto ipv6 %s", chain, cfg.deny(ReasonIPv6))
 	// 4. Private, link-local, metadata and transfer ranges.
-	b.line("%s ip daddr %s %s", chain, addressing.TransferSupernet, logDrop(k, ReasonBlockedRange))
-	b.line("%s ip daddr @blocked_ranges ip daddr != @blocked_exempt %s", chain, logDrop(k, ReasonBlockedRange))
+	b.line("%s ip daddr %s %s", chain, addressing.TransferSupernet, cfg.deny(ReasonBlockedRange))
+	b.line("%s ip daddr @blocked_ranges ip daddr != @blocked_exempt %s", chain, cfg.deny(ReasonBlockedRange))
 	// 5. New-connection rate. The limit lives in this chain, so it is per sandbox.
+	//    Always a drop: see SandboxConfig.Reject.
 	b.line("%s ct state new limit rate over %d/second burst %d packets %s",
 		chain, cfg.NewConnsPerSec, cfg.NewConnsPerSec, logDrop(k, ReasonRateLimit))
 	// 6. Concurrent connections. Anonymous connlimit state is per rule, and
 	//    this rule only sees sandbox k's packets, so the count is per sandbox.
-	b.line("%s ct state new ct count over %d counter log group %d prefix %q jump conn_reject",
-		chain, cfg.MaxConns, LogGroup, LogPrefix(k, ReasonConnLimit))
+	b.line("%s ct state new ct count over %d %s", chain, cfg.MaxConns, logReject(k, ReasonConnLimit))
 	// 7-8. Allowlist.
 	if cfg.Proxied {
 		// no_proxy destinations get what they would get without a proxy:
@@ -358,8 +395,8 @@ func RenderSandbox(cfg SandboxConfig) (string, error) {
 		// goes through the direct relay (sbnat_<k>) and QUIC to DNS-learned
 		// addresses is rejected.
 		if cfg.SNICheck {
-			b.line("%s ip daddr @direct_%d ip daddr @allow_%d ip daddr != @allow_cidr_%d udp dport { %s } counter log group %d prefix %q jump conn_reject",
-				chain, k, k, k, joinInts(cfg.sniPorts()), LogGroup, LogPrefix(k, ReasonQUICBlocked))
+			b.line("%s ip daddr @direct_%d ip daddr @allow_%d ip daddr != @allow_cidr_%d udp dport { %s } %s",
+				chain, k, k, k, joinInts(cfg.sniPorts()), logReject(k, ReasonQUICBlocked))
 		}
 		for _, direct := range []string{fmt.Sprintf("@direct_%d", k), "@direct_cidrs"} {
 			for _, set := range []string{"allow", "allow_cidr"} {
@@ -372,21 +409,20 @@ func RenderSandbox(cfg SandboxConfig) (string, error) {
 			b.line("%s ip daddr @%s_%d meta l4proto tcp accept", chain, set, k)
 		}
 		for _, set := range []string{"allow", "allow_cidr"} {
-			b.line("%s ip daddr @%s_%d counter log group %d prefix %q jump conn_reject",
-				chain, set, k, LogGroup, LogPrefix(k, ReasonNoProxyRoute))
+			b.line("%s ip daddr @%s_%d %s", chain, set, k, logReject(k, ReasonNoProxyRoute))
 		}
 	} else {
 		if cfg.SNICheck {
 			// QUIC carries its server name encrypted, so the relay cannot
 			// check it. allow_cidrs do not depend on the name.
-			b.line("%s ip daddr @allow_%d ip daddr != @allow_cidr_%d udp dport { %s } counter log group %d prefix %q jump conn_reject",
-				chain, k, k, joinInts(cfg.sniPorts()), LogGroup, LogPrefix(k, ReasonQUICBlocked))
+			b.line("%s ip daddr @allow_%d ip daddr != @allow_cidr_%d udp dport { %s } %s",
+				chain, k, k, joinInts(cfg.sniPorts()), logReject(k, ReasonQUICBlocked))
 		}
 		b.line("%s ip daddr @allow_%d accept", chain, k)
 		b.line("%s ip daddr @allow_cidr_%d accept", chain, k)
 	}
 	// 9. Default deny.
-	b.line("%s %s", chain, logDrop(k, ReasonNotAllowed))
+	b.line("%s %s", chain, cfg.deny(ReasonNotAllowed))
 
 	in := fmt.Sprintf("add rule inet %s sbin_%d", t, k)
 	b.line("%s ct state established,related accept", in)
@@ -399,7 +435,7 @@ func RenderSandbox(cfg SandboxConfig) (string, error) {
 	if cfg.Proxied && cfg.SNICheck {
 		b.line("%s ip daddr %s tcp dport %d ct status dnat accept", in, sb.HostAddr, addressing.RelayDirectPort)
 	}
-	b.line("%s %s", in, logDrop(k, ReasonHostAccess))
+	b.line("%s %s", in, cfg.deny(ReasonHostAccess))
 
 	// Runs only for traffic sb_<k> accepted. The redirect target is the
 	// incoming interface's address, 10.200.k.1, where the relay listens.

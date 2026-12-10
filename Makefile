@@ -11,7 +11,7 @@ E2E_ENV = SANDWALL=$(CURDIR)/$(BIN) $(if $(FC_ASSETS),FC_ASSETS=$(FC_ASSETS)) \
 	$(if $(CHROOT_BASE),CHROOT_BASE=$(CHROOT_BASE)) $(if $(E2E_TMP),E2E_TMP=$(E2E_TMP)) \
 	$(foreach v,CLONES CLONE_STAGGER FETCH_CONCURRENCY REAL_PROXY HTTP3_CURL,$(if $($(v)),$(v)=$($(v))))
 
-.PHONY: psl-update build test vet fmt-check license-check vulncheck release e2e e2e-m1 e2e-m2 e2e-m3 e2e-proxy e2e-s1 e2e-s1-real e2e-relay-cost e2e-synthetic e2e-dataplane e2e-quarantine e2e-alerts e2e-otel fc-assets clean
+.PHONY: psl-update build test vet fmt-check license-check vulncheck release e2e e2e-m1 e2e-m2 e2e-m3 e2e-proxy e2e-s1 e2e-s1-real e2e-relay-cost e2e-synthetic e2e-dataplane e2e-quarantine e2e-reject e2e-alerts e2e-otel fc-assets clean
 
 build:
 	CGO_ENABLED=0 GOOS=linux $(GO) build $(GOFLAGS) -ldflags '$(LDFLAGS)' -o $(BIN) ./cmd/sandwall
@@ -77,7 +77,7 @@ release: license-check
 	cd $(DIST) && sha256sum *.tar.gz > SHA256SUMS
 
 # Root-only end-to-end tests. Run inside a disposable Linux VM.
-e2e: e2e-m1 e2e-m2 e2e-m3 e2e-proxy e2e-s1 e2e-quarantine e2e-alerts e2e-otel e2e-synthetic e2e-dataplane
+e2e: e2e-m1 e2e-m2 e2e-m3 e2e-proxy e2e-s1 e2e-quarantine e2e-reject e2e-alerts e2e-otel e2e-synthetic e2e-dataplane
 
 e2e-m1: build
 	sudo $(E2E_ENV) bash test/e2e/m1.sh
@@ -92,6 +92,10 @@ e2e-s1: build
 # Quarantine: cut a sandbox off, keep it for forensics, release it.
 e2e-quarantine: build
 	sudo $(E2E_ENV) bash test/e2e/quarantine.sh
+
+# deny_action reject and drop, and listeners closed to everything but their sandbox.
+e2e-reject: build
+	sudo $(E2E_ENV) bash test/e2e/reject.sh
 
 # S2: policy-violation webhooks.
 e2e-alerts: build

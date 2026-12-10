@@ -64,7 +64,7 @@ the same allowlisted fetch, now from the quarantined sandbox:
                           veth-s<k>  ⇄  veth-h<k>   (host netns)
                                             │
   host nftables, table inet sandwall:       ▼
-    prerouting → sb_<k>     policy: allow, or log and drop
+    prerouting → sb_<k>     policy: allow, or log and drop (or reject)
     dstnat     → sbnat_<k>  allowed TCP to ports 80 and 443 → relay
     input      → sbin_<k>   only this sandbox's DNS proxy and relay
                    │                                  │
@@ -97,6 +97,8 @@ The [design document](docs/design.md) explains each part and the measurements be
 
 Requirements: Linux (tested on kernels 6.8 and 6.19), root, `nftables`, `iproute2`, `util-linux` (`setpriv`), and Go 1.26 to build from source.
 VM mode also needs `/dev/kvm` and the Firecracker `firecracker` and `jailer` binaries.
+A host that only runs the daemon for sandboxes that something else puts processes into (it joins the `sb<k>` namespace itself) needs less: `nftables` alone, as long as no policy sets a bandwidth limit.
+`iproute2` is used for bandwidth limits (`tc`), for `sandbox exec` and for VM mode (`ip netns exec`); `setpriv` for `sandbox exec`.
 Try it in a disposable VM: sandwall changes host firewall rules and sysctls (it restores the sysctls on `nuke`).
 
 Static binaries for amd64 and arm64 are on the [releases page](https://github.com/anvanster/sandwall/releases), with checksums and build provenance:
@@ -110,7 +112,7 @@ The commands below use a source build in `bin/`.
 
 ```sh
 make build                              # bin/sandwall
-sudo bin/sandwall daemon &               # API on /run/sandwall.sock, metrics on :9464
+sudo bin/sandwall daemon &               # API on /run/sandwall.sock, metrics on 127.0.0.1:9464
 
 sudo bin/sandwall sandbox create agent --policy demo/policy.yaml
 sudo bin/sandwall sandbox exec agent -- curl -sI https://pypi.org/    # allowed
@@ -175,6 +177,7 @@ Mappings are kept in the state directory and survive daemon restarts; connection
 ```yaml
 egress:
   default: deny                  # the only supported value
+  deny_action: drop              # or reject; default is the daemon's --deny-action (drop)
   allow_domains:
     - pypi.org                   # exactly this name
     - "*.pythonhosted.org"       # any subdomain, not the apex itself
@@ -216,6 +219,12 @@ For traffic leaving the host:
 8. Everything else is dropped (`not_allowed`).
 
 Traffic to the host itself is dropped (`host_access`), except DNS to the sandbox's own proxy.
+That includes a port of the host that another firewall table forwards elsewhere, such as a container's published port or a Kubernetes NodePort.
+
+With `deny_action: reject` (or the daemon's `--deny-action reject` for policies that do not say), steps 2, 3, 4 and 8 and `host_access` answer instead of dropping: TCP gets a reset, everything else an ICMP error.
+A program that connects to something it may not reach then fails at once and not after its timeout, which is what you want when the sandbox runs builds or tools that try several mirrors.
+The price is that the sandbox can tell a filtered destination from a dead one.
+The rate limit (step 5) and quarantine always drop, and every denial is logged the same either way.
 With the SNI check, step 7 first rejects QUIC to DNS-learned addresses (`quic_blocked`), and accepted TCP to the SNI check ports (80 and 443 by default) goes on to the relay.
 With an upstream proxy, step 7 accepts anything to a `no_proxy` destination (forwarded directly, its check-port TCP through a relay that dials it directly) and otherwise only TCP, which goes on to the relay; anything else to an allowed address is rejected (`no_proxy_route`).
 
@@ -328,7 +337,8 @@ Every line also has `ts`, `sandbox_id` and `verdict`.
 Flow byte counts come from conntrack and are layer 3 (they include IP and TCP headers).
 Identical deny events are logged at most once per second per sandbox; metrics still count every packet.
 
-Prometheus metrics on `:9464/metrics`, all labeled `sandbox`:
+Prometheus metrics on `127.0.0.1:9464/metrics` (`--metrics-addr`), all labeled `sandbox`.
+They name every sandbox, so the default listens on loopback only; give another address to let a scraper elsewhere reach them:
 
 | Metric | Extra label |
 |---|---|
@@ -374,6 +384,8 @@ With an upstream proxy, export goes through it, except to loopback and `no_proxy
 - No connection leaves the host unless its destination was returned by an allowlisted DNS answer or is in `allow_cidrs`.
   Behind an upstream proxy, the proxy is only ever asked for allowlisted names, addresses in `allow_cidrs`, or addresses the firewall already admitted.
 - No DNS query for a name that is not allowlisted reaches any resolver.
+- A sandbox's DNS proxy and relay answer that sandbox and the host only.
+  Containers on the same host and machines on its networks cannot query them.
 - Policy is enforced fail-closed.
   A sandbox interface without rules is dropped.
   While the daemon is down, each sandbox's data plane keeps enforcing the last policy applied; if it dies too, nothing answers the sandbox's DNS until the daemon restarts it.

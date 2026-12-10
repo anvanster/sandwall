@@ -26,6 +26,7 @@ import (
 	"github.com/anvanster/sandwall/internal/metrics"
 	"github.com/anvanster/sandwall/internal/nft"
 	"github.com/anvanster/sandwall/internal/otelexport"
+	"github.com/anvanster/sandwall/internal/policy"
 	"github.com/anvanster/sandwall/internal/relay"
 )
 
@@ -47,6 +48,7 @@ func newDaemonCmd(g *globalFlags) *cobra.Command {
 		otlpURL     string
 		otlpHeaders []string
 		otlpEvents  string
+		denyAction  string
 	)
 	cmd := &cobra.Command{
 		Use:   "daemon",
@@ -55,6 +57,9 @@ func newDaemonCmd(g *globalFlags) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if err := requireRoot(); err != nil {
 				return err
+			}
+			if !policy.ValidDenyAction(denyAction) {
+				return fmt.Errorf("--deny-action %q: want %s or %s", denyAction, policy.DenyDrop, policy.DenyReject)
 			}
 			prefixes := make([]netip.Prefix, 0, len(exempt))
 			for _, e := range exempt {
@@ -113,10 +118,11 @@ func newDaemonCmd(g *globalFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return runDaemon(cmd.Context(), g, metricsAddr, upstream, prefixes, paths, up, np, notes, synth, sniCheck, ports, eps, otlp)
+			return runDaemon(cmd.Context(), g, metricsAddr, upstream, prefixes, paths, up, np, notes, synth, sniCheck, ports, eps, otlp, denyAction)
 		},
 	}
-	cmd.Flags().StringVar(&metricsAddr, "metrics-addr", ":9464", "Prometheus listen address (empty to disable)")
+	cmd.Flags().StringVar(&metricsAddr, "metrics-addr", "127.0.0.1:9464", "Prometheus listen address (empty to disable); the metrics name every sandbox, so a wider address shows them to whoever reaches it")
+	cmd.Flags().StringVar(&denyAction, "deny-action", policy.DenyDrop, "what a denied packet gets when the policy has no egress.deny_action: drop (the client times out) or reject (a TCP reset or ICMP error; the client fails at once)")
 	cmd.Flags().StringVar(&upstream, "upstream-dns", "", "default upstream resolver ip:port (default: first nameserver in /etc/resolv.conf)")
 	cmd.Flags().StringSliceVar(&exempt, "blocked-exempt", nil, "CIDRs to carve out of the blocked ranges (testing only)")
 	cmd.Flags().StringVar(&paths.Firecracker, "firecracker", "", "firecracker binary (enables vm mode)")
@@ -250,7 +256,7 @@ func envFirst(names ...string) string {
 }
 
 func runDaemon(ctx context.Context, g *globalFlags, metricsAddr, upstream string, exempt []netip.Prefix, paths fc.Paths,
-	proxy *relay.Upstream, noProxy relay.NoProxy, noProxyNotes []string, synthetic netip.Prefix, sniCheck bool, sniPorts []int, webhooks []alert.Endpoint, otlp *otelexport.Config) error {
+	proxy *relay.Upstream, noProxy relay.NoProxy, noProxyNotes []string, synthetic netip.Prefix, sniCheck bool, sniPorts []int, webhooks []alert.Endpoint, otlp *otelexport.Config, denyAction string) error {
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	if len(exempt) > 0 {
 		log.Warn("blocked ranges have exemptions; do not use in production", "exempt", exempt)
@@ -267,6 +273,9 @@ func runDaemon(ctx context.Context, g *globalFlags, metricsAddr, upstream string
 	} else if sniCheck {
 		log.Info("SNI/Host check on", "ports", sniPorts)
 	}
+	if denyAction == policy.DenyReject {
+		log.Info("denied packets are rejected unless a policy says drop")
+	}
 	m := metrics.New()
 	mgr, err := daemon.New(ctx, daemon.Options{
 		StateDir:        g.stateDir,
@@ -278,6 +287,7 @@ func runDaemon(ctx context.Context, g *globalFlags, metricsAddr, upstream string
 		SyntheticDNS:    synthetic,
 		SNICheck:        sniCheck,
 		SNIPorts:        sniPorts,
+		DenyAction:      denyAction,
 		Webhooks:        webhooks,
 		OTLP:            otlp,
 		FC:              paths,

@@ -58,10 +58,37 @@ func TestParseDefaults(t *testing.T) {
 	}
 }
 
+func TestDenyAction(t *testing.T) {
+	cases := []struct {
+		doc, daemon string
+		want        bool
+	}{
+		{"egress:\n  allow_domains: [example.com]\n", "", false},
+		{"egress:\n  allow_domains: [example.com]\n", DenyDrop, false},
+		{"egress:\n  allow_domains: [example.com]\n", DenyReject, true},
+		{"egress:\n  deny_action: reject\n", DenyDrop, true},
+		{"egress:\n  deny_action: \" Reject \"\n", "", true},
+		{"egress:\n  deny_action: drop\n", DenyReject, false},
+	}
+	for _, c := range cases {
+		p, err := Parse([]byte(c.doc))
+		if err != nil {
+			t.Fatalf("%q: %v", c.doc, err)
+		}
+		if got := p.Rejects(c.daemon); got != c.want {
+			t.Errorf("%q with daemon default %q: rejects = %v, want %v", c.doc, c.daemon, got, c.want)
+		}
+	}
+	if !ValidDenyAction(DenyDrop) || !ValidDenyAction(DenyReject) || ValidDenyAction("") || ValidDenyAction("refuse") {
+		t.Error("ValidDenyAction accepts the wrong values")
+	}
+}
+
 func TestParseRejects(t *testing.T) {
 	cases := map[string]string{
 		"unknown field":     "egress:\n  allow_domain: [x.com]\n",
 		"default allow":     "egress:\n  default: allow\n",
+		"bad deny action":   "egress:\n  deny_action: refuse\n",
 		"mid wildcard":      "egress:\n  allow_domains: [\"foo.*.com\"]\n",
 		"tld wildcard":      "egress:\n  allow_domains: [\"*.com\"]\n",
 		"ip as domain":      "egress:\n  allow_domains: [1.2.3.4]\n",

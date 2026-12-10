@@ -103,6 +103,9 @@ type Options struct {
 	SNICheck bool
 	// SNIPorts are the ports SNICheck covers; empty means nft.DefaultSNIPorts.
 	SNIPorts []int
+	// DenyAction is policy.DenyDrop or policy.DenyReject for policies
+	// without egress.deny_action; empty means drop.
+	DenyAction string
 	// FC locates firecracker and jailer for VM mode. VM mode is unavailable
 	// when either binary is unset.
 	FC      fc.Paths
@@ -716,6 +719,7 @@ func (mgr *Manager) sandboxRules(k int, pol *policy.Policy, allowed, direct []nf
 		NewConnsPerSec:  pol.Limits.NewConnsPerSec,
 		Allowed:         allowed,
 		PreserveAllowed: preserve,
+		Reject:          pol.Rejects(mgr.opts.DenyAction),
 	}
 }
 

@@ -31,6 +31,7 @@ flush chain inet sandwall forward
 add map inet sandwall fwd_vmap { type ifname : verdict; }
 delete map inet sandwall fwd_vmap
 add rule inet sandwall forward oifname @quarantined counter drop
+add rule inet sandwall forward iifname "veth-h*" ct status dnat iifname vmap @in_vmap
 add rule inet sandwall forward oifname "veth-h*" ct state established,related accept
 add rule inet sandwall forward oifname "veth-h*" counter drop
 add chain inet sandwall input { type filter hook input priority filter; policy accept; }
@@ -38,6 +39,7 @@ flush chain inet sandwall input
 add rule inet sandwall input iifname "veth-h*" meta pkttype { broadcast, multicast } fib saddr type local accept
 add rule inet sandwall input iifname vmap @in_vmap
 add rule inet sandwall input iifname "veth-h*" counter log group 1 prefix "sandwall:0:unknown_iface " drop
+add rule inet sandwall input iifname != "veth-h*" iifname != "lo" ip daddr 10.200.0.0/16 counter drop
 add chain inet sandwall postrouting { type nat hook postrouting priority srcnat; policy accept; }
 flush chain inet sandwall postrouting
 add rule inet sandwall postrouting ip saddr 10.200.0.0/16 oifname != "veth-h*" masquerade
