@@ -2,7 +2,7 @@ module github.com/anvanster/sandwall
 
 go 1.26.0
 
-toolchain go1.26.9
+toolchain go1.26.12
 
 require (
 	github.com/florianl/go-nflog/v2 v2.3.0
