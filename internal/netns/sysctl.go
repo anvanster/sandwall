@@ -9,6 +9,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+
+	"github.com/ti-mo/conntrack"
 )
 
 // HostSysctls are the host-wide settings sandwall needs. Their original
@@ -31,10 +33,30 @@ func sysctlExists(key string) bool {
 	return err == nil
 }
 
+// loadConntrack makes the kernel load nf_conntrack where it is a module that
+// nothing has used since boot; its sysctls do not exist before that. A
+// conntrack query is enough: the kernel loads what answers it, so no modprobe
+// is needed. An error is not the last word, because the sysctls decide.
+func loadConntrack() error {
+	c, err := conntrack.Dial(nil)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	_, err = c.Stats()
+	return err
+}
+
 // EnableHostSysctls records original values to stateFile (only if no record
 // exists yet, so a daemon restart never overwrites the true originals) and
 // then applies HostSysctls.
 func EnableHostSysctls(stateFile string) error {
+	const acct = "net/netfilter/nf_conntrack_acct"
+	if !sysctlExists(acct) {
+		if err := loadConntrack(); !sysctlExists(acct) {
+			return fmt.Errorf("sysctl %s is missing and nf_conntrack could not be loaded: %w", acct, errors.Join(err, fs.ErrNotExist))
+		}
+	}
 	if _, err := os.Stat(stateFile); errors.Is(err, fs.ErrNotExist) {
 		orig := make(map[string]string, len(HostSysctls))
 		for k := range HostSysctls {
