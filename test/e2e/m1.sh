@@ -5,7 +5,9 @@ trap finish EXIT
 
 P="$E2E_DIR/policies"
 orig_fwd=$(sysctl -n net.ipv4.ip_forward)
-orig_acct=$(sysctl -n net.netfilter.nf_conntrack_acct)
+# On a host where nothing has used conntrack since boot the sysctl does not
+# exist yet: the daemon then has to load the module, and nuke leaves the default.
+orig_acct=$(sysctl -n net.netfilter.nf_conntrack_acct 2>/dev/null || echo 0)
 
 log "setup"
 sandwall nuke >/dev/null

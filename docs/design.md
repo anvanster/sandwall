@@ -84,6 +84,7 @@ Logs live under `--log-dir` (default `/var/log/sandwall`) and outlive their sand
 
 A restarted daemon re-applies every sandbox idempotently, adopts its running data plane and Firecracker VM, and keeps the existing contents of its allow sets, so established clients keep working.
 `net.ipv4.ip_forward`, `net.netfilter.nf_conntrack_acct` and `net.netfilter.nf_conntrack_events` are set at daemon start; their original values are recorded once, never overwritten by a restart, and restored by `nuke`.
+The conntrack ones exist only once the `nf_conntrack` module is loaded, which on a freshly booted host nothing may have done yet; the daemon then sends a conntrack query, which makes the kernel load it.
 
 `nuke` removes everything sandwall created, with or without a running daemon.
 It asks a live daemon to drop its state, then sweeps the host directly: it kills every data plane, SIGKILLs any process still inside an `sb<k>` netns, and removes namespaces, interfaces, nftables tables, jails and state.
