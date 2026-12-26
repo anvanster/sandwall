@@ -73,6 +73,12 @@ expect_eq() {
 	if [[ "$got" == "$want" ]]; then pass "$desc"; else fail "$desc: got '$got', want '$want'"; fi
 }
 
+# expect_match <desc> <got> <regex>
+expect_match() {
+	local desc=$1 got=$2 want=$3
+	if [[ "$got" =~ $want ]]; then pass "$desc"; else fail "$desc: got '$got', want a match for '$want'"; fi
+}
+
 # wait_log <sandbox> <desc> <jq boolean expr>: poll the sandbox log until a
 # line matches (up to 5s).
 wait_log() {

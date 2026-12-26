@@ -145,7 +145,8 @@ func TestTriggerReasonsExist(t *testing.T) {
 	produced := []string{
 		nft.ReasonDNSBypass, nft.ReasonBlockedRange, nft.ReasonNotAllowed, nft.ReasonHostAccess,
 		nft.ReasonRateLimit, nft.ReasonConnLimit, nft.ReasonIPv6, nft.ReasonQUICBlocked, nft.ReasonNoProxyRoute,
-		relay.ReasonSNIMismatch, relay.ReasonHostMismatch, relay.ReasonBadClientHello, relay.ReasonProxyRefused,
+		relay.ReasonSNIMismatch, relay.ReasonHostMismatch, relay.ReasonBadClientHello, relay.ReasonNoName,
+		relay.ReasonBadRequest, relay.ReasonProxyRefused,
 		ReasonDNSRefused, ReasonDNSRateLimited,
 	}
 	for _, r := range policy.TriggerReasons {

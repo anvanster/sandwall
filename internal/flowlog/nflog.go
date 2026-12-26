@@ -19,6 +19,11 @@ import (
 // still count every packet.
 const dedupeWindow = time.Second
 
+// maxLastSeen bounds what is remembered for that: a sandbox can send to a new
+// port with every packet. Forgetting early only means that a repeated line is
+// logged once more, and Sink bounds the lines.
+const maxLastSeen = 1 << 16
+
 // Resolver maps a sandbox index from a log prefix to its sandbox ID.
 type Resolver func(k int) (sandboxID string, ok bool)
 
@@ -112,6 +117,9 @@ func (c *DenyCollector) handle(a nflog.Attribute) {
 	last, seen := c.lastSeen[key]
 	suppress := seen && now.Sub(last) < dedupeWindow
 	if !suppress {
+		if len(c.lastSeen) >= maxLastSeen {
+			clear(c.lastSeen)
+		}
 		c.lastSeen[key] = now
 	}
 	c.mu.Unlock()

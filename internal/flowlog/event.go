@@ -11,9 +11,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/time/rate"
 )
 
 // Event types.
@@ -29,6 +32,24 @@ const (
 	// TypeQuarantine records a sandbox being quarantined (verdict
 	// "quarantined") or released ("released"); reason is the operator's.
 	TypeQuarantine = "quarantine"
+	// TypeSuppressed stands for the events of one kind that were not logged
+	// because there were too many of them (see Sink): of_type and reason say
+	// which kind, count how many.
+	TypeSuppressed = "suppressed"
+)
+
+// What a sandbox can make the log grow by. Every event is one it causes, and
+// the log is on a disk that others use too.
+const (
+	// maxField bounds a text the sandbox chose (a name it asked for, a Host
+	// header). DNS names are shorter than this.
+	maxField   = 255
+	maxAnswers = 64
+	// kindRate and kindBurst bound the lines per second of one kind of event
+	// (type, verdict and, for a denial, reason). Per kind, so that a flood of
+	// one cannot hide another.
+	kindRate  = 100
+	kindBurst = 1000
 )
 
 // Event is one JSONL log line. Fields irrelevant to a type are omitted.
@@ -63,12 +84,33 @@ type Event struct {
 	HTTPHost    string `json:"http_host,omitempty"`
 	ProxyStatus int    `json:"proxy_status,omitempty"`
 	ConnectMS   int64  `json:"connect_ms,omitempty"`
+
+	// Suppressed
+	OfType string `json:"of_type,omitempty"`
+	Count  uint64 `json:"count,omitempty"`
+}
+
+// clip cuts what the sandbox chose the length of.
+func (e *Event) clip() {
+	for _, s := range []*string{&e.QName, &e.SNI, &e.HTTPHost, &e.Target, &e.Reason, &e.DstDomain} {
+		*s = clipText(*s)
+	}
+	if n := len(e.Answers); n > maxAnswers {
+		e.Answers = append(slices.Clone(e.Answers[:maxAnswers]), fmt.Sprintf("and %d more", n-maxAnswers))
+	}
+}
+
+func clipText(s string) string {
+	if len(s) <= maxField {
+		return s
+	}
+	return strings.ToValidUTF8(s[:maxField], "") + "..."
 }
 
 // IsDenial reports whether an event records something the policy blocked.
 func (e *Event) IsDenial() bool {
 	return e.Type == TypeDeny || e.Type == TypeQuarantine ||
-		((e.Type == TypeDNS || e.Type == TypeRelay) && e.Verdict != "allow")
+		((e.Type == TypeDNS || e.Type == TypeRelay || e.Type == TypeSuppressed) && e.Verdict != "allow")
 }
 
 // Path returns the log file for a sandbox.
@@ -77,15 +119,42 @@ func Path(dir, sandboxID string) string {
 }
 
 // Sink fans events out to one append-only file per sandbox.
+//
+// It bounds what a sandbox can write by causing events: each kind of event
+// has its own rate, and what is above it is counted and reported once a
+// second in a line of its own (TypeSuppressed).
 type Sink struct {
 	dir      string
 	mu       sync.Mutex
-	files    map[string]*os.File
+	files    map[string]*logFile
 	observer func(Event)
 }
 
+type logFile struct {
+	*os.File
+	kinds map[kind]*budget
+}
+
+type kind struct{ typ, verdict, reason string }
+
+type budget struct {
+	limiter    *rate.Limiter
+	suppressed uint64
+}
+
+// kindOf names the budget an event counts against. Only denials have reasons
+// from a fixed list; the others can be the text of an error.
+func kindOf(e *Event) kind {
+	k := kind{typ: e.Type, verdict: e.Verdict}
+	if e.Verdict == "deny" {
+		k.reason = e.Reason
+	}
+	return k
+}
+
 // SetObserver registers fn to see every event written to an open sandbox
-// log, after it is written. fn must not block.
+// log, after it is written, and those that are not written because there are
+// too many of them. fn must not block.
 func (s *Sink) SetObserver(fn func(Event)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -97,7 +166,7 @@ func NewSink(dir string) (*Sink, error) {
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return nil, err
 	}
-	return &Sink{dir: dir, files: map[string]*os.File{}}, nil
+	return &Sink{dir: dir, files: map[string]*logFile{}}, nil
 }
 
 // Open starts accepting events for a sandbox. Reopening is a no-op.
@@ -111,7 +180,7 @@ func (s *Sink) Open(sandboxID string) error {
 	if err != nil {
 		return err
 	}
-	s.files[sandboxID] = f
+	s.files[sandboxID] = &logFile{File: f, kinds: map[kind]*budget{}}
 	return nil
 }
 
@@ -124,7 +193,62 @@ func (s *Sink) Close(sandboxID string) error {
 		return nil
 	}
 	delete(s.files, sandboxID)
+	f.reportSuppressed(sandboxID)
 	return f.Close()
+}
+
+// write appends one line. One write per line on an O_APPEND file keeps lines
+// intact.
+func (f *logFile) write(e Event) {
+	line, err := json.Marshal(e)
+	if err != nil {
+		return
+	}
+	_, _ = f.Write(append(line, '\n'))
+}
+
+// reportSuppressed writes one line for each kind of event that had more than
+// could be logged since the last time. The caller holds s.mu.
+func (f *logFile) reportSuppressed(sandboxID string) {
+	for k, b := range f.kinds {
+		if b.suppressed > 0 {
+			f.write(Event{
+				TS: time.Now(), Type: TypeSuppressed, SandboxID: sandboxID, Verdict: k.verdict,
+				Reason: k.reason, OfType: k.typ, Count: b.suppressed,
+			})
+			b.suppressed = 0
+		}
+	}
+}
+
+// admit reports whether there is room for one more event like e. The first
+// one that has none starts the wait for the line that says so. The caller
+// holds s.mu.
+func (s *Sink) admit(f *logFile, e *Event) bool {
+	if e.Type == TypeQuarantine {
+		return true
+	}
+	k := kindOf(e)
+	b, ok := f.kinds[k]
+	if !ok {
+		b = &budget{limiter: rate.NewLimiter(kindRate, kindBurst)}
+		f.kinds[k] = b
+	}
+	if b.limiter.Allow() {
+		return true
+	}
+	b.suppressed++
+	if b.suppressed == 1 {
+		id := e.SandboxID
+		time.AfterFunc(time.Second, func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.files[id] == f {
+				f.reportSuppressed(id)
+			}
+		})
+	}
+	return false
 }
 
 // Write appends one event. Events for sandboxes that are not open are dropped.
@@ -132,16 +256,11 @@ func (s *Sink) Write(e Event) {
 	if e.TS.IsZero() {
 		e.TS = time.Now()
 	}
-	line, err := json.Marshal(e)
-	if err != nil {
-		return
-	}
-	line = append(line, '\n')
+	e.clip()
 	s.mu.Lock()
 	f, ok := s.files[e.SandboxID]
-	if ok {
-		// One write per line on an O_APPEND file keeps lines intact.
-		_, _ = f.Write(line)
+	if ok && s.admit(f, &e) {
+		f.write(e)
 	}
 	obs := s.observer
 	s.mu.Unlock()
@@ -155,6 +274,7 @@ func (s *Sink) CloseAll() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for id, f := range s.files {
+		f.reportSuppressed(id)
 		_ = f.Close()
 		delete(s.files, id)
 	}
@@ -233,14 +353,17 @@ const followPoll = 200 * time.Millisecond
 // Follow calls fn for every complete JSONL line appended to path after the
 // call, until ctx is done. Lines already there are skipped, so a restarted
 // reader never replays them; a file created later is read from its start,
-// and a truncated one from its new start. Lines that do not parse are
-// skipped.
+// and a truncated one from its new start, but without the events up to the
+// newest one seen: whoever keeps the file small may have written its last part
+// back. Lines that do not parse are skipped.
 func Follow(ctx context.Context, path string, fn func(Event)) {
 	var (
 		f       *os.File
 		r       *bufio.Reader
 		offset  int64
 		partial []byte
+		newest  = time.Now() // of the events passed on or skipped
+		kept    time.Time    // up to here, a truncated file repeats itself
 	)
 	defer func() {
 		if f != nil {
@@ -277,7 +400,10 @@ func Follow(ctx context.Context, path string, fn func(Event)) {
 					break
 				}
 				var e Event
-				if json.Unmarshal(partial, &e) == nil {
+				if json.Unmarshal(partial, &e) == nil && (e.TS.IsZero() || e.TS.After(kept)) {
+					if e.TS.After(newest) {
+						newest = e.TS
+					}
 					fn(e)
 				}
 				partial = partial[:0]
@@ -285,6 +411,7 @@ func Follow(ctx context.Context, path string, fn func(Event)) {
 			if st, err := f.Stat(); err == nil && st.Size() < offset {
 				f.Close()
 				f = nil
+				kept = newest
 				open(false)
 			}
 		}

@@ -79,7 +79,7 @@ var TriggerReasons = []string{
 	"dns_bypass", "blocked_range", "not_allowed", "host_access", "rate_limit",
 	"conn_limit", "ipv6", "quic_blocked", "no_proxy_route",
 	// relay (relay events with verdict deny)
-	"sni_mismatch", "host_mismatch", "bad_client_hello", "proxy_refused",
+	"sni_mismatch", "host_mismatch", "bad_client_hello", "no_name", "bad_request", "proxy_refused",
 	// DNS proxy: a name that is not allowlisted, and the query rate limit
 	"dns_refused", "dns_ratelimited",
 }
