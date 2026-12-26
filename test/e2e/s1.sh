@@ -42,6 +42,68 @@ expect_fail "non-allowlisted SNI to an allowed address fails" \
 	sbx t1 curl -sk -m 5 --resolve "evil.test:443:$A" https://evil.test/
 wait_log t1 "sni_mismatch logged" '.type=="relay" and .reason=="sni_mismatch" and .sni=="evil.test"'
 
+log "ways around the check"
+# raw <port> <pieces>: sends the pieces to the allowed address, separated by
+# waits, and prints what comes back. "-1.5" waits 1.5s, "tls:<name>" is a
+# ClientHello for that name; the others are texts with escapes.
+raw() {
+	sbx t1 python3 - "$A" "$@" <<'PY'
+import socket, ssl, sys, time
+s = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=5)
+try:
+    for piece in sys.argv[3:]:
+        if piece[0] == "-":
+            time.sleep(float(piece[1:]))
+        elif piece.startswith("tls:"):
+            out = ssl.MemoryBIO()
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            try:
+                ctx.wrap_bio(ssl.MemoryBIO(), out, server_hostname=piece[4:] or None).do_handshake()
+            except ssl.SSLWantReadError:
+                pass
+            s.sendall(out.read())
+        else:
+            s.sendall(piece.encode().decode("unicode_escape").encode("latin-1"))
+    print(s.recv(200).split(b"\r\n")[0].decode("latin-1"))
+except socket.timeout:
+    print("open")
+except OSError:
+    print("reset")
+PY
+}
+sbx t1 curl -sS -m 10 -o /dev/null http://a.attacker.test/ # its address is allowed for a while
+good='GET / HTTP/1.1\r\nHost: a.attacker.test\r\nConnection: close\r\n\r\n'
+evil='GET / HTTP/1.1\r\nHost: evil.test\r\nConnection: close\r\n\r\n'
+expect_match "raw request to the allowed site" "$(raw 80 "$good")" 'HTTP/1.* 200'
+expect_match "the same after a wait" "$(raw 80 -1.5 "$good")" 'HTTP/1.* 200'
+expect_match "the same in two pieces" "$(raw 80 G -0.3 "${good#G}")" 'HTTP/1.* 200'
+expect_match "another site after a wait" "$(raw 80 -1.5 "$evil")" 'HTTP/1.* 403'
+expect_match "another site in two pieces" "$(raw 80 G -0.3 "${evil#G}")" 'HTTP/1.* 403'
+expect_match "another site after a blank line" "$(raw 80 "\r\n$evil")" 'HTTP/1.* 403'
+expect_match "another site with an unknown method" "$(raw 80 "FETCH${evil#GET}")" 'HTTP/1.* 403'
+expect_eq "HTTP/2 without TLS" "$(raw 80 'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n')" reset
+expect_eq "neither TLS nor HTTP" "$(raw 443 '\x00\x01\x02\x03')" reset
+wait_log t1 "no_name logged" '.type=="relay" and .reason=="no_name"'
+expect_eq "allowlisted SNI after a wait" "$(raw 443 -1.5 tls:a.attacker.test)" open
+mismatches=$(count_events t1 '.reason=="sni_mismatch"')
+expect_eq "another SNI after a wait" "$(raw 443 -1.5 tls:evil.test)" reset
+expect_ok "logged as sni_mismatch" test "$(count_events t1 '.reason=="sni_mismatch"')" -gt "$mismatches"
+expect_eq "TLS without SNI" "$(raw 443 tls:)" reset
+expect_match "an endless request head" \
+	"$(sbx t1 python3 -c "
+import socket
+s = socket.create_connection(('$A', 80), timeout=10)
+n = 0
+try:
+    s.sendall(b'GET / HTTP/1.1\r\nHost: a.attacker.test\r\nX: ')
+    while n < 16 << 20:
+        n += s.send(b'x' * 65536)
+except OSError:
+    pass
+print('cut' if n < 16 << 20 else 'taken')")" cut
+wait_log t1 "bad_request logged" '.type=="relay" and .reason=="bad_request"'
+
 log "scope of the check"
 sbx t1 bash -c "echo x >/dev/udp/$A/443"
 wait_log t1 "QUIC to a DNS-learned address rejected" \

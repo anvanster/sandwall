@@ -130,10 +130,11 @@ sudo bin/sandwall nuke                                  # remove everything sand
 
 Allowed TCP connections to ports 80 and 443 (`--sni-check-ports` changes the list) go through a per-sandbox relay on `10.200.k.1:15001`.
 It reads the TLS ClientHello SNI or the HTTP `Host` of every request and, if the name is allowlisted (or the address is inside `allow_cidrs`), connects to the original destination and splices the connection; otherwise it resets the connection (`sni_mismatch`) or answers 403 (`host_mismatch`).
+A connection to one of these ports that names no site (TLS without SNI, HTTP/2 without TLS, anything that is neither TLS nor HTTP) is reset too (`no_name`), unless the address is inside `allow_cidrs`; SSH is let through.
 There is no TLS termination.
 QUIC (UDP to the same ports) to DNS-learned addresses is rejected (`quic_blocked`) because its server name cannot be checked; clients fall back to TCP.
 Other ports are forwarded unchecked.
-Add a port only if its clients speak first with TLS or HTTP (`--sni-check-ports 80,443,8443`, say); for a server-first protocol the relay waits 1s for a name before it connects.
+Add a port only if its clients speak first with TLS or HTTP (`--sni-check-ports 80,443,8443`, say): the relay connects onward only once it has read an allowed name, so a server-first protocol does not work on these ports.
 Turn it off with `daemon --sni-check=false`.
 
 ### VM mode
@@ -271,10 +272,11 @@ The quarantine event's reason says which trigger fired and the last event that c
 Reasons a trigger can count:
 
 - firewall denies: `dns_bypass`, `blocked_range`, `not_allowed`, `host_access`, `rate_limit`, `conn_limit`, `ipv6`, `quic_blocked`, `no_proxy_route`;
-- relay refusals: `sni_mismatch`, `host_mismatch`, `bad_client_hello`, `proxy_refused`;
+- relay refusals: `sni_mismatch`, `host_mismatch`, `no_name`, `bad_client_hello`, `bad_request`, `proxy_refused`;
 - DNS: `dns_refused` (a name that is not allowlisted) and `dns_ratelimited` (over `dns_qps`).
 
 Events are counted as logged, so identical denied packets (same reason, protocol, destination and port) count at most once per second: counts measure attempts, not retransmits.
+Events that are left out of the log because there are too many of them (see [Observability](#observability)) are counted all the same.
 A trigger fires once; a release re-arms the triggers with counts from zero, and so does `policy apply`.
 Triggers are off unless the policy has a `quarantine` block.
 `dns_bypass`, `sni_mismatch` and `host_mismatch` rarely come from well-behaved software, so low counts suit them; `not_allowed` and `dns_refused` also come from ordinary misconfiguration, such as a missing allowlist entry, and want higher counts.
@@ -331,11 +333,14 @@ Logs outlive the sandbox.
 | `flow` | `proto`, `dst_ip`, `dst_port`, `dst_domain`, `bytes_out`, `bytes_in`, `ts_start`, `ts_end` |
 | `deny` | `reason`, `proto`, `dst_ip`, `dst_port` |
 | `quarantine` | `verdict` (`quarantined`, `released`), `reason` (the operator's) |
-| `relay` | connections through the relay: `src_port`, `dst_ip`, `dst_port`, `dst_domain`, `target` (dialed address, or the proxy's CONNECT/request target), `sni`, `http_host`, `proxy_status` (with a proxy), `connect_ms`; on `deny`, `reason` (`sni_mismatch`, `host_mismatch`, `bad_client_hello`, `dial_error`, `proxy_refused`, `proxy_error`, `conn_limit`) |
+| `relay` | connections through the relay: `src_port`, `dst_ip`, `dst_port`, `dst_domain`, `target` (dialed address, or the proxy's CONNECT/request target), `sni`, `http_host`, `proxy_status` (with a proxy), `connect_ms`; on `deny`, `reason` (`sni_mismatch`, `host_mismatch`, `bad_client_hello`, `dial_error`, `no_name`, `bad_request`, `proxy_refused`, `proxy_error`, `conn_limit`) |
+| `suppressed` | stands for events that were not logged one by one: `of_type`, `reason`, `count` |
 
 Every line also has `ts`, `sandbox_id` and `verdict`.
 Flow byte counts come from conntrack and are layer 3 (they include IP and TCP headers).
 Identical deny events are logged at most once per second per sandbox; metrics still count every packet.
+A sandbox cannot fill the disk with its log at will: of each kind of event (type, verdict and reason) 100 lines a second are written, after a burst of 1000, and one `suppressed` line a second counts the rest.
+Names and `Host` headers are cut at 255 bytes.
 
 Prometheus metrics on `127.0.0.1:9464/metrics` (`--metrics-addr`), all labeled `sandbox`.
 They name every sandbox, so the default listens on loopback only; give another address to let a scraper elsewhere reach them:

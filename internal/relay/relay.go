@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,8 +39,14 @@ const (
 	ReasonSNIMismatch    = "sni_mismatch"
 	ReasonHostMismatch   = "host_mismatch"
 	ReasonBadClientHello = "bad_client_hello"
-	ReasonProxyRefused   = "proxy_refused"
-	ReasonProxyError     = "proxy_error"
+	// ReasonNoName: a connection that has to name an allowlisted site and
+	// names none: TLS without SNI, or neither TLS nor HTTP.
+	ReasonNoName = "no_name"
+	// ReasonBadRequest: an HTTP request that cannot be read, or whose head
+	// is too large.
+	ReasonBadRequest   = "bad_request"
+	ReasonProxyRefused = "proxy_refused"
+	ReasonProxyError   = "proxy_error"
 	// ReasonDialError: without an upstream proxy, the original destination
 	// did not accept the relay's connection.
 	ReasonDialError = "dial_error"
@@ -64,7 +71,8 @@ const (
 
 const (
 	// peekTimeout is how long the relay waits for the client to speak
-	// first. Server-first protocols (SMTP, ...) get the DNS-learned name.
+	// first before it connects onward, on ports where the server may be the
+	// one to start (SMTP, ...). See mustName for the others.
 	peekTimeout  = time.Second
 	helloTimeout = 10 * time.Second
 )
@@ -248,33 +256,123 @@ func (r *Relay) serve(c *net.TCPConn) {
 		return
 	}
 	ev := r.baseEvent(c, dst)
-	br := bufio.NewReader(c)
+	hc := newHeadConn(c)
+	br := bufio.NewReader(hc)
 
-	_ = c.SetReadDeadline(time.Now().Add(peekTimeout))
-	first, err := br.Peek(1)
+	// Without a name, all that is known is that the address belongs to an
+	// allowlisted site, and other sites may share it.
+	named := !r.allowedByAddress(dst.Addr())
+	strict := named && r.mustName(dst.Port())
+	wait := peekTimeout
+	if strict {
+		wait = idleTimeout
+	}
+	_ = c.SetReadDeadline(time.Now().Add(wait))
+	_, err = br.Peek(1)
 	_ = c.SetReadDeadline(time.Time{})
-	switch {
-	case isTimeout(err):
-		// The client waits for the server to speak first.
-		r.tunnel(c, br, nil, dst, "", ev)
-	case err != nil:
+	if isTimeout(err) {
+		if !strict {
+			// The client waits for the server to speak first. What it says
+			// after that is still looked at.
+			r.tunnel(c, br, nil, dst, "", ev, named)
+		}
+		return
+	}
+	if err != nil {
 		return // closed before sending anything
-	case first[0] == 0x16: // TLS handshake record
-		_ = c.SetReadDeadline(time.Now().Add(helloTimeout))
-		sni, hello, herr := readClientHello(br)
-		_ = c.SetReadDeadline(time.Time{})
-		if herr != nil {
-			r.deny(ev, ReasonBadClientHello)
+	}
+	what, err := readOpening(c, br)
+	if err != nil {
+		return
+	}
+	switch what {
+	case openingTLS:
+		sni, hello, reason := r.readName(c, br, named)
+		ev.SNI = sni
+		if reason != "" {
+			r.deny(ev, reason)
 			reset(c)
 			return
 		}
-		ev.SNI = sni
-		r.tunnel(c, br, hello, dst, sni, ev)
-	case looksLikeHTTP(br):
-		r.serveHTTP(c, br, dst, ev)
+		r.tunnel(c, br, hello, dst, sni, ev, false)
+	case openingHTTP:
+		r.serveHTTP(c, hc, br, dst, ev, named)
 	default:
-		r.tunnel(c, br, nil, dst, "", ev)
+		if (strict && what != openingSSH) || (named && what == openingHTTP2) {
+			r.deny(ev, ReasonNoName)
+			reset(c)
+			return
+		}
+		r.tunnel(c, br, nil, dst, "", ev, false)
 	}
+}
+
+// mustName reports whether a connection to port has to name an allowlisted
+// site before anything is sent onward. That holds for the SNI check ports,
+// which are for TLS and HTTP, and there the relay without a proxy gets
+// nothing else. With a proxy it gets every port, and on the others the
+// server may be the one to speak first.
+func (r *Relay) mustName(port uint16) bool {
+	return r.cfg.Upstream == nil || port == 80 || port == 443
+}
+
+// allowedByAddress reports whether the policy allows dst itself, whatever
+// name a connection to it carries.
+func (r *Relay) allowedByAddress(dst netip.Addr) bool {
+	if r.cfg.Synthetic.IsValid() && r.cfg.Synthetic.Contains(dst) {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return slices.ContainsFunc(r.cidrs, func(p netip.Prefix) bool { return p.Contains(dst) })
+}
+
+// readName reads the TLS ClientHello. reason is why it is refused, or "".
+func (r *Relay) readName(c *net.TCPConn, br *bufio.Reader, named bool) (sni string, hello []byte, reason string) {
+	_ = c.SetReadDeadline(time.Now().Add(helloTimeout))
+	sni, hello, err := readClientHello(br)
+	_ = c.SetReadDeadline(time.Time{})
+	if err != nil {
+		return "", nil, ReasonBadClientHello
+	}
+	if _, err := netip.ParseAddr(sni); named && (sni == "" || err == nil) {
+		return sni, nil, ReasonNoName
+	}
+	return sni, hello, ""
+}
+
+// checkLate looks at the first bytes of a client that let the server speak
+// first, and reports whether they may go on. TLS has to name an allowlisted
+// site like any other. An HTTP request can no longer be checked one by one
+// here, so it is refused; the client's next try speaks at once.
+func (r *Relay) checkLate(c *net.TCPConn, br *bufio.Reader, up io.Writer, dst netip.AddrPort, ev flowlog.Event) bool {
+	if _, err := br.Peek(1); err != nil {
+		return true // nothing to check, and the copy sees the same
+	}
+	what, err := readOpening(c, br)
+	if err != nil {
+		return false
+	}
+	switch what {
+	case openingTLS:
+		sni, hello, reason := r.readName(c, br, true)
+		if reason == "" {
+			if _, reason = r.decide(dst.Addr(), sni); reason == nameMismatch {
+				reason = ReasonSNIMismatch
+			}
+		}
+		if reason != "" {
+			ev.SNI = sni
+			r.deny(ev, reason)
+			return false
+		}
+		_, err := up.Write(hello)
+		return err == nil
+	case openingHTTP, openingHTTP2:
+		r.deny(ev, ReasonNoName)
+		return false
+	}
+	return true
 }
 
 // decide picks the proxy target host for a connection to dst. name is the
@@ -310,7 +408,7 @@ func (r *Relay) decide(dst netip.Addr, name string) (host, reason string) {
 		}
 		name = ""
 	} else if name != "" {
-		if allow.Allows(name) {
+		if isHostname(name) && allow.Allows(name) {
 			return strings.ToLower(strings.TrimSuffix(name, ".")), ""
 		}
 		if inCIDRs && !synthetic {
@@ -328,8 +426,10 @@ func (r *Relay) decide(dst netip.Addr, name string) (host, reason string) {
 }
 
 // tunnel carries a connection through a CONNECT tunnel. prefix holds bytes
-// already consumed from the client (the ClientHello).
-func (r *Relay) tunnel(c *net.TCPConn, br *bufio.Reader, prefix []byte, dst netip.AddrPort, name string, ev flowlog.Event) {
+// already consumed from the client (the ClientHello). late means that the
+// client has said nothing yet, and that its first bytes are to be checked.
+func (r *Relay) tunnel(c *net.TCPConn, br *bufio.Reader, prefix []byte, dst netip.AddrPort, name string, ev flowlog.Event, late bool) {
+	first := ev
 	host, reason := r.decide(dst.Addr(), name)
 	if reason != "" {
 		if reason == nameMismatch {
@@ -372,7 +472,11 @@ func (r *Relay) tunnel(c *net.TCPConn, br *bufio.Reader, prefix []byte, dst neti
 		}
 	}
 	r.allowed(ev)
-	splice(c, br, up.(*net.TCPConn), upR)
+	var check func() bool
+	if late {
+		check = func() bool { return r.checkLate(c, br, up, dst, first) }
+	}
+	splice(c, br, up.(*net.TCPConn), upR, check)
 }
 
 // dialDirect connects to the original destination from the host. The
@@ -386,9 +490,10 @@ func (r *Relay) dialDirect(dst netip.AddrPort) (net.Conn, error) {
 // request: to the proxy in absolute form (proxies commonly allow CONNECT
 // only to port 443, so plain HTTP is not tunnelled), or without a proxy to
 // the original destination as they came.
-func (r *Relay) serveHTTP(c *net.TCPConn, br *bufio.Reader, dst netip.AddrPort, base flowlog.Event) {
+func (r *Relay) serveHTTP(c *net.TCPConn, hc *headConn, br *bufio.Reader, dst netip.AddrPort, base flowlog.Event, named bool) {
 	var (
 		up   net.Conn
+		upHC *headConn
 		upBr *bufio.Reader
 	)
 	defer func() {
@@ -397,12 +502,25 @@ func (r *Relay) serveHTTP(c *net.TCPConn, br *bufio.Reader, dst netip.AddrPort, 
 		}
 	}()
 	for {
-		req, err := http.ReadRequest(br)
+		if _, err := br.Peek(1); err != nil {
+			return // idle until the client closed it
+		}
+		req, err := readRequest(hc, br)
 		if err != nil {
+			if !gone(err) {
+				r.deny(base, ReasonBadRequest)
+				writeStatus(c, http.StatusBadRequest)
+			}
 			return
 		}
 		ev := base
 		ev.HTTPHost = req.Host
+		if req.Method == "PRI" && named {
+			// HTTP/2 without TLS after an HTTP/1 request; see openingHTTP2.
+			r.deny(ev, ReasonNoName)
+			reset(c)
+			return
+		}
 		if req.Method == http.MethodConnect {
 			r.deny(ev, ReasonHostMismatch)
 			writeStatus(c, http.StatusMethodNotAllowed)
@@ -436,11 +554,19 @@ func (r *Relay) serveHTTP(c *net.TCPConn, br *bufio.Reader, dst netip.AddrPort, 
 				writeStatus(c, http.StatusBadGateway)
 				return
 			}
-			upBr = bufio.NewReader(up)
+			upHC = newHeadConn(up)
+			upBr = bufio.NewReader(upHC)
 			defer context.AfterFunc(r.ctx, func() { up.Close() })()
 		}
 		req.Header.Del("Proxy-Authorization")
 		req.Header.Del("Proxy-Connection")
+		if named && strings.Contains(strings.ToLower(strings.Join(req.Header.Values("Upgrade"), ",")), "h2c") {
+			// As with PRI: what follows such an upgrade cannot be checked.
+			// Without the offer the server answers in HTTP/1.1.
+			for _, h := range []string{"Upgrade", "HTTP2-Settings", "Connection"} {
+				req.Header.Del(h)
+			}
+		}
 		if direct {
 			err = req.Write(up)
 		} else {
@@ -458,7 +584,7 @@ func (r *Relay) serveHTTP(c *net.TCPConn, br *bufio.Reader, dst netip.AddrPort, 
 			r.upstreamFailed(ev, 0, err)
 			return
 		}
-		resp, err := readFinalResponse(upBr, req, c)
+		resp, err := readFinalResponse(upHC, upBr, req, c)
 		if err != nil {
 			r.upstreamFailed(ev, 0, err)
 			writeStatus(c, http.StatusBadGateway)
@@ -473,7 +599,7 @@ func (r *Relay) serveHTTP(c *net.TCPConn, br *bufio.Reader, dst netip.AddrPort, 
 			if err := resp.Write(c); err != nil {
 				return
 			}
-			splice(c, br, up.(*net.TCPConn), upBr)
+			splice(c, br, up.(*net.TCPConn), upBr, nil)
 			return
 		}
 		werr := resp.Write(c)
@@ -486,9 +612,11 @@ func (r *Relay) serveHTTP(c *net.TCPConn, br *bufio.Reader, dst netip.AddrPort, 
 
 // readFinalResponse reads the response to req, passing interim 1xx
 // responses other than 101 straight to the client.
-func readFinalResponse(br *bufio.Reader, req *http.Request, client io.Writer) (*http.Response, error) {
+func readFinalResponse(h *headConn, br *bufio.Reader, req *http.Request, client io.Writer) (*http.Response, error) {
 	for {
+		h.limit(maxResponseHead)
 		resp, err := http.ReadResponse(br, req)
+		h.unlimited()
 		if err != nil {
 			return nil, err
 		}
@@ -546,9 +674,17 @@ func (r *Relay) count(result, reason string) {
 }
 
 // splice copies both ways until both sides are done, passing half-closes on.
-func splice(c *net.TCPConn, cr io.Reader, up *net.TCPConn, upr io.Reader) {
+// check, if there is one, runs before the first byte of the client is passed
+// on, and ends the connection when it returns false.
+func splice(c *net.TCPConn, cr io.Reader, up *net.TCPConn, upr io.Reader, check func() bool) {
 	done := make(chan struct{})
 	go func() {
+		if check != nil && !check() {
+			reset(c)
+			_ = up.Close()
+			close(done)
+			return
+		}
 		_, _ = io.Copy(up, cr)
 		_ = up.CloseWrite()
 		close(done)
@@ -556,19 +692,6 @@ func splice(c *net.TCPConn, cr io.Reader, up *net.TCPConn, upr io.Reader) {
 	_, _ = io.Copy(c, upr)
 	_ = c.CloseWrite()
 	<-done
-}
-
-var httpMethods = []string{"GET ", "HEAD ", "POST ", "PUT ", "DELETE ", "OPTIONS ", "PATCH ", "TRACE ", "CONNECT "}
-
-// looksLikeHTTP checks the bytes already buffered, so it never waits.
-func looksLikeHTTP(br *bufio.Reader) bool {
-	b, _ := br.Peek(br.Buffered())
-	for _, m := range httpMethods {
-		if len(b) >= len(m) && string(b[:len(m)]) == m {
-			return true
-		}
-	}
-	return false
 }
 
 func hostOnly(hostport string) string {

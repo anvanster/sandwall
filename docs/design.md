@@ -217,6 +217,12 @@ Dropped packets are logged to one NFLOG group, with the sandbox and reason in th
 Identical deny events (same sandbox, reason, protocol, destination and port) are logged at most once per second, so retransmits or a flood of dropped packets cannot flood the log.
 `sandwall_denied_total` still counts every packet.
 
+That does not bound a sandbox that varies the destination, the name it asks for or the `Host` it sends, so the log has a limit of its own.
+Each kind of event (type, verdict and, for a denial, reason) has a budget of 100 lines per second with a burst of 1000; what is over it is counted, and one `suppressed` event per second and kind says how many there were.
+The budget is per kind so that a flood of one cannot hide another.
+Triggers, alerts and metrics see every event, logged or not.
+Texts that the sandbox chose are cut at 255 bytes.
+
 ## DNS proxy
 
 Each sandbox's resolver is its own DNS proxy on `10.200.k.1:53`, set through `/etc/netns/sb<k>/resolv.conf`.
@@ -286,17 +292,25 @@ The listening address identifies the sandbox, so attribution never depends on lo
 
 - An allowlisted TLS SNI or HTTP `Host` passes.
 - One that is not allowlisted is refused (`sni_mismatch`, or `host_mismatch` with a 403 for HTTP), unless the original destination is inside `allow_cidrs`.
-- A connection with no name (no SNI, an IP-literal Host, a protocol that is neither TLS nor HTTP) passes, since the firewall already admitted its address.
-  For a client that sends nothing, the relay waits 1s before deciding.
+- A connection with no name (no SNI, an IP literal as SNI, HTTP/2 without TLS, a protocol that is neither TLS nor HTTP) is refused (`no_name`), unless the original destination is inside `allow_cidrs`.
+  That the firewall admitted the address says only that one site there is allowlisted, and closing the gap to the others is what the relay is for: whatever it lets through unread is a way around the check.
+  SSH, recognized by its banner, is the exception; it has no name to check, and no server takes it for a request to a site.
+- A client that sends nothing gets nothing: the relay connects onward only after it has decided, and closes the connection after 2 minutes of silence.
+- A request that cannot be read, or whose head is larger than 64 KiB or takes longer than 30s, is answered with 400 (`bad_request`).
+
+Behind an upstream proxy the relay gets every port, and on those other than 80 and 443 the server may be the one to speak first.
+There a client that is silent for 1s is connected, and its first bytes are checked when they come: TLS has to name an allowlisted site, and HTTP is refused, since its requests can no longer be checked one by one.
+Other protocols pass on these ports.
 
 There is no TLS termination.
 The ClientHello is parsed by `crypto/tls` (a server handshake aborted from `GetConfigForClient`), so hellos split across records or segments are read as a TLS server would read them.
 Bytes that start like TLS but hold no parsable ClientHello are refused (`bad_client_hello`).
 The consumed bytes are replayed to the destination before the relay splices the two connections.
 For plain HTTP, the relay checks the `Host` of every request on a keep-alive connection.
+It takes offers to upgrade to HTTP/2 without TLS (`h2c`) out of a request, because it could not read the requests that follow.
 
-The relay recognizes TLS and HTTP by content, not by port.
-A port whose protocol is server-first (SMTP, SSH) still works through it but waits 1s for a name, so such ports should not be in `--sni-check-ports`.
+The relay recognizes TLS and HTTP by content, not by port, and by what a server would accept rather than by a list of methods: blank lines before a request, unknown methods and requests that arrive a byte at a time are HTTP too.
+A port whose protocol is server-first (SMTP) does not work through it without a proxy, so such ports must not be in `--sni-check-ports`.
 
 ### QUIC
 
@@ -376,7 +390,7 @@ veth-h<k> ─► prerouting filter: iifname vmap → sb_<k>
 The relay sends `CONNECT pypi.org:443`, not `CONNECT 151.101.0.223:443`.
 Proxies often refuse CONNECT to addresses, apply their own policy and logging by name, and may be the only component that can resolve external names.
 The name must be allowlisted, by the same rules as in direct mode; a connection to an `allow_cidrs` address with no allowlisted name uses the address as the CONNECT target.
-A connection with no name gets the name the sandbox last resolved for the address, else the address, which the firewall already admitted.
+A connection with no name (see [Decision rules](#decision-rules) for where one may pass) gets the name the sandbox last resolved for the address, else the address, which the firewall already admitted.
 
 The relay does not require the name to resolve, in the sandbox's DNS cache, to the original destination.
 The proxy resolves the name itself and never uses the original address, so that binding would add nothing once the name is checked.
